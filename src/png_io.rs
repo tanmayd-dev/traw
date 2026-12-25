@@ -130,14 +130,25 @@ pub fn encode_png_rgba(w: u32, h: u32, rgba: &[u8]) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-pub fn write_png_rgba(path: &Path, w: u32, h: u32, rgba: &[u8]) -> io::Result<()> {
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            let _ = fs::create_dir_all(parent);
+            fs::create_dir_all(parent)?;
         }
     }
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("traw"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    fs::write(&tmp_path, bytes)?;
+    fs::rename(&tmp_path, path)
+}
+
+pub fn write_png_rgba(path: &Path, w: u32, h: u32, rgba: &[u8]) -> io::Result<()> {
     let bytes = encode_png_rgba(w, h, rgba)?;
-    fs::write(path, bytes)
+    write_atomic(path, &bytes)
 }
 
 fn paeth(a: u8, b: u8, c: u8) -> u8 {

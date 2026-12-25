@@ -1,19 +1,21 @@
 //! Hybrid document model (`src/doc.rs`):
-//! - Infinite/growable sparse 256x256 RGBA tiled raster layers
-//! - Editable vector layers (Line, Arrow, Rect, Ellipse, Polyline/Bezier)
+//! - Infinite/growable sparse 256x256 RGBA tiled raster layers with Copy-on-Write (`Arc<Tile>`)
+//! - Editable vector layers (Line, Arrow, Rect, Ellipse, Polyline)
 //! - Optional non-permanent `ExportRegion` overlay
-//! - Undo / Redo stack
-//! - Single custom binary `.traw` format (v1) with zlib-compressed tiles
-//! - PNG import (single transparent layer) & flattened export
+//! - Zero-copy Undo / Redo stack via `Arc<Tile>` sharing
+//! - Single custom binary `.traw` format (v1) with zlib-compressed tiles & atomic writes
+//! - PNG import (single transparent layer) & tile-iterated flattened export
 
 use crate::config::{DEFAULT_UNDO_LIMIT, TILE_BYTES, TILE_SIZE, TILE_SIZE_I32, TRAW_MAGIC, TRAW_VERSION};
-use crate::png_io::{write_png_rgba, zlib_compress, zlib_decompress};
+use crate::png_io::{write_atomic, write_png_rgba, zlib_compress, zlib_decompress};
 use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub type TileKey = (i32, i32);
+pub type TileMap = HashMap<TileKey, Arc<Tile>>;
 
 #[inline]
 pub fn world_to_tile(wx: i32, wy: i32) -> (TileKey, usize, usize) {
@@ -39,7 +41,6 @@ impl Tile {
     }
 
     pub fn is_empty(&self) -> bool {
-        // Fast check on alpha bytes
         self.data.chunks_exact(4).all(|px| px[3] == 0)
     }
 
@@ -53,6 +54,29 @@ impl Tile {
     pub fn set_px(&mut self, lx: usize, ly: usize, col: [u8; 4]) {
         let i = (ly * TILE_SIZE + lx) * 4;
         self.data[i..i + 4].copy_from_slice(&col);
+    }
+
+    #[inline]
+    pub fn blend_px(&mut self, lx: usize, ly: usize, src: [u8; 4]) {
+        let i = (ly * TILE_SIZE + lx) * 4;
+        let dst = [self.data[i], self.data[i + 1], self.data[i + 2], self.data[i + 3]];
+        let out = blend_rgba(dst, src);
+        self.data[i..i + 4].copy_from_slice(&out);
+    }
+
+    #[inline]
+    pub fn erase_px(&mut self, lx: usize, ly: usize, alpha: u8) {
+        let i = (ly * TILE_SIZE + lx) * 4;
+        let da = self.data[i + 3] as u32;
+        if da == 0 {
+            return;
+        }
+        let na = (da * (255 - alpha as u32) + 127) / 255;
+        if na == 0 {
+            self.data[i..i + 4].copy_from_slice(&[0, 0, 0, 0]);
+        } else {
+            self.data[i + 3] = na as u8;
+        }
     }
 }
 
@@ -115,12 +139,12 @@ impl VectorObj {
 #[derive(Clone)]
 pub enum LayerData {
     Raster {
-        tiles: HashMap<TileKey, Tile>,
+        tiles: TileMap,
     },
     Vector {
         objects: Vec<VectorObj>,
         /// Cached rasterized tiles so the GPU renders vector layers through the exact same pipeline.
-        cache_tiles: HashMap<TileKey, Tile>,
+        cache_tiles: TileMap,
         dirty: bool,
     },
 }
@@ -263,6 +287,25 @@ impl Document {
         self.version = self.version.wrapping_add(1).max(1);
     }
 
+    pub fn display_name(&self) -> String {
+        self.project_path
+            .as_ref()
+            .or(self.last_export_path.as_ref())
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("untitled")
+            .to_string()
+    }
+
+    pub fn undo_len(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    pub fn redo_len(&self) -> usize {
+        self.redo_stack.len()
+    }
+
+    /// Cheap copy-on-write snapshot: only clones `Arc<Tile>` pointers, not pixel buffers.
     pub fn push_undo(&mut self) {
         let entry = UndoEntry {
             layers: self.layers.clone(),
@@ -288,8 +331,10 @@ impl Document {
         };
         self.redo_stack.push(cur);
         for l in &mut self.layers {
-            if let LayerData::Vector { dirty, .. } = &mut l.data {
-                *dirty = true;
+            if let LayerData::Vector { dirty, cache_tiles, .. } = &mut l.data {
+                if cache_tiles.is_empty() {
+                    *dirty = true;
+                }
             }
         }
         self.bump_version();
@@ -308,8 +353,10 @@ impl Document {
         };
         self.undo_stack.push(cur);
         for l in &mut self.layers {
-            if let LayerData::Vector { dirty, .. } = &mut l.data {
-                *dirty = true;
+            if let LayerData::Vector { dirty, cache_tiles, .. } = &mut l.data {
+                if cache_tiles.is_empty() {
+                    *dirty = true;
+                }
             }
         }
         self.bump_version();
@@ -337,6 +384,53 @@ impl Document {
         self.layers.insert(insert_at, Layer::new_vector(id, name));
         self.active_layer = insert_at;
         self.bump_version();
+    }
+
+    pub fn duplicate_active_layer(&mut self) -> bool {
+        let Some(src) = self.layers.get(self.active_layer).cloned() else {
+            return false;
+        };
+        self.push_undo();
+        let id = self.next_layer_id;
+        self.next_layer_id += 1;
+        let mut copy = src;
+        copy.id = id;
+        copy.name = format!("{} copy", copy.name);
+        let insert_at = (self.active_layer + 1).min(self.layers.len());
+        self.layers.insert(insert_at, copy);
+        self.active_layer = insert_at;
+        self.bump_version();
+        true
+    }
+
+    pub fn clear_active_layer(&mut self) -> bool {
+        let Some(layer) = self.layers.get(self.active_layer) else {
+            return false;
+        };
+        let has_content = match &layer.data {
+            LayerData::Raster { tiles } => !tiles.is_empty(),
+            LayerData::Vector { objects, .. } => !objects.is_empty(),
+        };
+        if !has_content {
+            return false;
+        }
+        self.push_undo();
+        if let Some(layer) = self.layers.get_mut(self.active_layer) {
+            match &mut layer.data {
+                LayerData::Raster { tiles } => tiles.clear(),
+                LayerData::Vector {
+                    objects,
+                    cache_tiles,
+                    dirty,
+                } => {
+                    objects.clear();
+                    cache_tiles.clear();
+                    *dirty = false;
+                }
+            }
+        }
+        self.bump_version();
+        true
     }
 
     pub fn ensure_active_vector(&mut self) -> usize {
@@ -389,11 +483,14 @@ impl Document {
         }
     }
 
-    pub fn adjust_active_opacity(&mut self, delta: f32) {
+    pub fn set_active_opacity(&mut self, opacity: f32) {
         if let Some(l) = self.layers.get_mut(self.active_layer) {
-            l.opacity = (l.opacity + delta).clamp(0.05, 1.0);
-            self.dirty = true;
-            self.bump_version();
+            let clamped = opacity.clamp(0.05, 1.0);
+            if (l.opacity - clamped).abs() > 1e-4 {
+                l.opacity = clamped;
+                self.dirty = true;
+                self.bump_version();
+            }
         }
     }
 
@@ -422,11 +519,9 @@ impl Document {
             self.layers[dst_idx] = converted;
         }
 
-        let top_tiles: Vec<(TileKey, Vec<u8>)> = match top.data {
-            LayerData::Raster { tiles } => tiles.into_iter().map(|(k, t)| (k, t.data)).collect(),
-            LayerData::Vector { cache_tiles, .. } => {
-                cache_tiles.into_iter().map(|(k, t)| (k, t.data)).collect()
-            }
+        let top_tiles: Vec<(TileKey, Arc<Tile>)> = match top.data {
+            LayerData::Raster { tiles } => tiles.into_iter().collect(),
+            LayerData::Vector { cache_tiles, .. } => cache_tiles.into_iter().collect(),
         };
 
         let dst_off = [
@@ -436,10 +531,18 @@ impl Document {
         if top.visible {
             let dx = top_off[0] - dst_off[0];
             let dy = top_off[1] - dst_off[1];
-            for ((tx, ty), data) in top_tiles {
+            for ((tx, ty), tile) in top_tiles {
                 let wx0 = tx * TILE_SIZE_I32 + dx;
                 let wy0 = ty * TILE_SIZE_I32 + dy;
-                self.blend_rgba_into_layer(dst_idx, wx0, wy0, TILE_SIZE_I32, TILE_SIZE_I32, &data, top_opacity);
+                self.blend_rgba_into_layer(
+                    dst_idx,
+                    wx0,
+                    wy0,
+                    TILE_SIZE_I32,
+                    TILE_SIZE_I32,
+                    &tile.data,
+                    top_opacity,
+                );
             }
         }
         self.active_layer = dst_idx;
@@ -447,6 +550,7 @@ impl Document {
         true
     }
 
+    #[cfg(test)]
     pub fn set_pixel_layer(&mut self, layer_idx: usize, wx: i32, wy: i32, col: [u8; 4]) {
         let ver = self.version;
         let Some(layer) = self.layers.get_mut(layer_idx) else {
@@ -457,13 +561,15 @@ impl Document {
         };
         let (key, lx, ly) = world_to_tile(wx, wy);
         if col[3] == 0 {
-            if let Some(tile) = tiles.get_mut(&key) {
+            if let Some(arc_tile) = tiles.get_mut(&key) {
+                let tile = Arc::make_mut(arc_tile);
                 tile.set_px(lx, ly, [0, 0, 0, 0]);
                 tile.version = ver;
             }
             return;
         }
-        let tile = tiles.entry(key).or_insert_with(|| Tile::new(ver));
+        let arc_tile = tiles.entry(key).or_insert_with(|| Arc::new(Tile::new(ver)));
+        let tile = Arc::make_mut(arc_tile);
         tile.set_px(lx, ly, col);
         tile.version = ver;
     }
@@ -480,33 +586,75 @@ impl Document {
         tile_map.get(&key).map(|t| t.get_px(lx, ly)).unwrap_or([0, 0, 0, 0])
     }
 
+    #[allow(dead_code)]
     pub fn blend_pixel_layer(&mut self, layer_idx: usize, wx: i32, wy: i32, src: [u8; 4]) {
         if src[3] == 0 {
             return;
         }
-        let dst = self.get_pixel_layer(layer_idx, wx, wy);
-        let out = blend_rgba(dst, src);
-        self.set_pixel_layer(layer_idx, wx, wy, out);
+        let ver = self.version;
+        let Some(layer) = self.layers.get_mut(layer_idx) else {
+            return;
+        };
+        let LayerData::Raster { tiles } = &mut layer.data else {
+            return;
+        };
+        let (key, lx, ly) = world_to_tile(wx, wy);
+        let arc_tile = tiles.entry(key).or_insert_with(|| Arc::new(Tile::new(ver)));
+        let tile = Arc::make_mut(arc_tile);
+        tile.blend_px(lx, ly, src);
+        tile.version = ver;
     }
 
+    #[allow(dead_code)]
     pub fn erase_pixel_layer(&mut self, layer_idx: usize, wx: i32, wy: i32, alpha: u8) {
-        let dst = self.get_pixel_layer(layer_idx, wx, wy);
-        if dst[3] == 0 {
+        if alpha == 0 {
             return;
         }
-        let na = (dst[3] as f32 * (1.0 - alpha as f32 / 255.0)).round().clamp(0.0, 255.0) as u8;
-        let out = if na == 0 { [0, 0, 0, 0] } else { [dst[0], dst[1], dst[2], na] };
-        self.set_pixel_layer(layer_idx, wx, wy, out);
+        let ver = self.version;
+        let Some(layer) = self.layers.get_mut(layer_idx) else {
+            return;
+        };
+        let LayerData::Raster { tiles } = &mut layer.data else {
+            return;
+        };
+        let (key, lx, ly) = world_to_tile(wx, wy);
+        if let Some(arc_tile) = tiles.get_mut(&key) {
+            let tile = Arc::make_mut(arc_tile);
+            tile.erase_px(lx, ly, alpha);
+            tile.version = ver;
+        }
     }
 
     pub fn blit_rgba_into_layer(&mut self, layer_idx: usize, wx0: i32, wy0: i32, w: i32, h: i32, rgba: &[u8]) {
+        let ver = self.version;
+        let Some(layer) = self.layers.get_mut(layer_idx) else {
+            return;
+        };
+        let LayerData::Raster { tiles } = &mut layer.data else {
+            return;
+        };
+        let mut last_key: Option<TileKey> = None;
         for y in 0..h {
+            let wy = wy0 + y;
+            let ty = wy.div_euclid(TILE_SIZE_I32);
+            let ly = wy.rem_euclid(TILE_SIZE_I32) as usize;
+            let row_base = (y * w) as usize * 4;
             for x in 0..w {
-                let i = ((y * w + x) * 4) as usize;
-                let px = [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]];
-                if px[3] > 0 {
-                    self.set_pixel_layer(layer_idx, wx0 + x, wy0 + y, px);
+                let i = row_base + x as usize * 4;
+                if rgba[i + 3] == 0 {
+                    continue;
                 }
+                let wx = wx0 + x;
+                let tx = wx.div_euclid(TILE_SIZE_I32);
+                let lx = wx.rem_euclid(TILE_SIZE_I32) as usize;
+                let key = (tx, ty);
+                if last_key != Some(key) {
+                    last_key = Some(key);
+                }
+                let arc_tile = tiles.entry(key).or_insert_with(|| Arc::new(Tile::new(ver)));
+                let tile = Arc::make_mut(arc_tile);
+                tile.set_px(lx, ly, [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]);
+                tile.version = ver;
             }
         }
     }
@@ -521,14 +669,32 @@ impl Document {
         rgba: &[u8],
         opacity: f32,
     ) {
+        let ver = self.version;
+        let Some(layer) = self.layers.get_mut(layer_idx) else {
+            return;
+        };
+        let LayerData::Raster { tiles } = &mut layer.data else {
+            return;
+        };
+        let op_u32 = (opacity.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
         for y in 0..h {
+            let wy = wy0 + y;
+            let ty = wy.div_euclid(TILE_SIZE_I32);
+            let ly = wy.rem_euclid(TILE_SIZE_I32) as usize;
+            let row_base = (y * w) as usize * 4;
             for x in 0..w {
-                let i = ((y * w + x) * 4) as usize;
-                let a = (rgba[i + 3] as f32 * opacity).round().clamp(0.0, 255.0) as u8;
-                if a > 0 {
-                    let px = [rgba[i], rgba[i + 1], rgba[i + 2], a];
-                    self.blend_pixel_layer(layer_idx, wx0 + x, wy0 + y, px);
+                let i = row_base + x as usize * 4;
+                let a = ((rgba[i + 3] as u32 * op_u32 + 127) / 255) as u8;
+                if a == 0 {
+                    continue;
                 }
+                let wx = wx0 + x;
+                let tx = wx.div_euclid(TILE_SIZE_I32);
+                let lx = wx.rem_euclid(TILE_SIZE_I32) as usize;
+                let arc_tile = tiles.entry((tx, ty)).or_insert_with(|| Arc::new(Tile::new(ver)));
+                let tile = Arc::make_mut(arc_tile);
+                tile.blend_px(lx, ly, [rgba[i], rgba[i + 1], rgba[i + 2], a]);
+                tile.version = ver;
             }
         }
     }
@@ -541,11 +707,18 @@ impl Document {
             }
             let lx = (wx as f32 - layer.offset[0]).round() as i32;
             let ly = (wy as f32 - layer.offset[1]).round() as i32;
-            let i = self.layers.iter().position(|l| l.id == layer.id).unwrap();
-            let mut px = self.get_pixel_layer(i, lx, ly);
-            px[3] = (px[3] as f32 * layer.opacity).round().clamp(0.0, 255.0) as u8;
-            if px[3] > 0 {
-                acc = blend_rgba(acc, px);
+            let (key, px_x, px_y) = world_to_tile(lx, ly);
+            let tile_map = match &layer.data {
+                LayerData::Raster { tiles } => tiles,
+                LayerData::Vector { cache_tiles, .. } => cache_tiles,
+            };
+            if let Some(tile) = tile_map.get(&key) {
+                let mut px = tile.get_px(px_x, px_y);
+                let op_u32 = (layer.opacity.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+                px[3] = ((px[3] as u32 * op_u32 + 127) / 255) as u8;
+                if px[3] > 0 {
+                    acc = blend_rgba(acc, px);
+                }
             }
         }
         acc
@@ -577,7 +750,7 @@ impl Document {
         }
     }
 
-    /// Bounding box across all visible layers in world pixels `[x, y, w, h]`.
+    /// Single-pass bounding box across all visible layers in world pixels `[x, y, w, h]`.
     pub fn content_bounds(&self) -> Option<[i32; 4]> {
         let mut min_x = i32::MAX;
         let mut min_y = i32::MAX;
@@ -595,21 +768,27 @@ impl Document {
                 LayerData::Vector { cache_tiles, .. } => cache_tiles,
             };
             for (&(tx, ty), tile) in tile_map {
-                if tile.is_empty() {
-                    continue;
-                }
                 let base_x = tx * TILE_SIZE_I32 + ox;
                 let base_y = ty * TILE_SIZE_I32 + oy;
+                let data = &tile.data;
                 for ly in 0..TILE_SIZE {
+                    let row_off = ly * TILE_SIZE * 4;
+                    let wy = base_y + ly as i32;
                     for lx in 0..TILE_SIZE {
-                        let i = (ly * TILE_SIZE + lx) * 4;
-                        if tile.data[i + 3] > 0 {
+                        if data[row_off + lx * 4 + 3] > 0 {
                             let wx = base_x + lx as i32;
-                            let wy = base_y + ly as i32;
-                            min_x = min_x.min(wx);
-                            min_y = min_y.min(wy);
-                            max_x = max_x.max(wx + 1);
-                            max_y = max_y.max(wy + 1);
+                            if wx < min_x {
+                                min_x = wx;
+                            }
+                            if wy < min_y {
+                                min_y = wy;
+                            }
+                            if wx + 1 > max_x {
+                                max_x = wx + 1;
+                            }
+                            if wy + 1 > max_y {
+                                max_y = wy + 1;
+                            }
                         }
                     }
                 }
@@ -623,6 +802,19 @@ impl Document {
         }
     }
 
+    pub fn export_dimensions(&self, opts: &ExportOptions) -> [i32; 4] {
+        let region = if opts.use_region {
+            self.export_region.map(|r| [r.x, r.y, r.w, r.h])
+        } else {
+            None
+        }
+        .or_else(|| self.content_bounds())
+        .unwrap_or([0, 0, 512, 512]);
+        let [rx, ry, rw, rh] = region;
+        let scale = opts.scale.clamp(1, 4) as i32;
+        [rx, ry, rw.max(1) * scale, rh.max(1) * scale]
+    }
+
     pub fn export_png(&mut self, opts: &ExportOptions) -> io::Result<(u32, u32, PathBuf)> {
         self.rebuild_vector_caches();
         let region = if opts.use_region {
@@ -634,9 +826,11 @@ impl Document {
         .unwrap_or([0, 0, 512, 512]);
 
         let [rx, ry, rw, rh] = region;
+        let rw = rw.max(1);
+        let rh = rh.max(1);
         let scale = opts.scale.clamp(1, 4) as i32;
-        let out_w = (rw.max(1) * scale) as u32;
-        let out_h = (rh.max(1) * scale) as u32;
+        let out_w = (rw * scale) as u32;
+        let out_h = (rh * scale) as u32;
 
         let mut rgba = vec![0u8; out_w as usize * out_h as usize * 4];
         if !opts.transparent_bg {
@@ -645,29 +839,56 @@ impl Document {
             }
         }
 
+        // Tile-iterated export: skip all empty/non-overlapping tiles completely.
         for layer in &self.layers {
             if !layer.visible {
                 continue;
             }
             let ox = layer.offset[0].round() as i32;
             let oy = layer.offset[1].round() as i32;
+            let op_u32 = (layer.opacity.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
             let tile_map = match &layer.data {
                 LayerData::Raster { tiles } => tiles,
                 LayerData::Vector { cache_tiles, .. } => cache_tiles,
             };
-            for oy_px in 0..out_h as i32 {
-                let wy = ry + oy_px / scale - oy;
-                for ox_px in 0..out_w as i32 {
-                    let wx = rx + ox_px / scale - ox;
-                    let (key, lx, ly) = world_to_tile(wx, wy);
-                    if let Some(tile) = tile_map.get(&key) {
-                        let mut src = tile.get_px(lx, ly);
-                        src[3] = (src[3] as f32 * layer.opacity).round().clamp(0.0, 255.0) as u8;
-                        if src[3] > 0 {
-                            let idx = ((oy_px as u32 * out_w + ox_px as u32) * 4) as usize;
-                            let dst = [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]];
-                            let out = blend_rgba(dst, src);
-                            rgba[idx..idx + 4].copy_from_slice(&out);
+
+            for (&(tx, ty), tile) in tile_map {
+                let wx0 = tx * TILE_SIZE_I32 + ox;
+                let wy0 = ty * TILE_SIZE_I32 + oy;
+                let wx1 = wx0 + TILE_SIZE_I32;
+                let wy1 = wy0 + TILE_SIZE_I32;
+
+                // Intersect with export region in world coords
+                let ix0 = wx0.max(rx);
+                let iy0 = wy0.max(ry);
+                let ix1 = wx1.min(rx + rw);
+                let iy1 = wy1.min(ry + rh);
+                if ix0 >= ix1 || iy0 >= iy1 {
+                    continue;
+                }
+
+                let tdata = &tile.data;
+                for wy in iy0..iy1 {
+                    let ly = (wy - wy0) as usize;
+                    let src_row = ly * TILE_SIZE * 4;
+                    let dy_base = (wy - ry) * scale;
+                    for wx in ix0..ix1 {
+                        let lx = (wx - wx0) as usize;
+                        let si = src_row + lx * 4;
+                        let sa = ((tdata[si + 3] as u32 * op_u32 + 127) / 255) as u8;
+                        if sa == 0 {
+                            continue;
+                        }
+                        let src = [tdata[si], tdata[si + 1], tdata[si + 2], sa];
+                        let dx_base = (wx - rx) * scale;
+                        for sy in 0..scale {
+                            let row_idx = ((dy_base + sy) as u32 * out_w) as usize;
+                            for sx in 0..scale {
+                                let di = (row_idx + (dx_base + sx) as usize) * 4;
+                                let dst = [rgba[di], rgba[di + 1], rgba[di + 2], rgba[di + 3]];
+                                let out = blend_rgba(dst, src);
+                                rgba[di..di + 4].copy_from_slice(&out);
+                            }
                         }
                     }
                 }
@@ -749,12 +970,7 @@ impl Document {
             }
         }
 
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = fs::create_dir_all(parent);
-            }
-        }
-        fs::write(path, out)?;
+        write_atomic(path, &out)?;
         self.project_path = Some(path.to_path_buf());
         self.dirty = false;
         Ok(())
@@ -815,7 +1031,7 @@ impl Document {
                         if raw.len() != TILE_BYTES {
                             return Err(io::Error::new(io::ErrorKind::InvalidData, "bad tile size"));
                         }
-                        tiles.insert((tx, ty), Tile { data: raw, version: 1 });
+                        tiles.insert((tx, ty), Arc::new(Tile { data: raw, version: 1 }));
                     }
                     LayerData::Raster { tiles }
                 }
@@ -931,34 +1147,71 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// Fast integer Porter-Duff "source over" RGBA blending (no per-pixel float divisions).
 #[inline]
 pub fn blend_rgba(dst: [u8; 4], src: [u8; 4]) -> [u8; 4] {
-    if src[3] == 0 {
+    let sa = src[3] as u32;
+    if sa == 0 {
         return dst;
     }
-    if src[3] == 255 || dst[3] == 0 {
+    let da = dst[3] as u32;
+    if sa == 255 || da == 0 {
         return src;
     }
-    let sa = src[3] as f32 / 255.0;
-    let da = dst[3] as f32 / 255.0;
-    let oa = sa + da * (1.0 - sa);
-    if oa <= 1e-6 {
+    let inv_sa = 255 - sa;
+    let da_scaled = (da * inv_sa + 127) / 255;
+    let oa = sa + da_scaled;
+    if oa == 0 {
         return [0, 0, 0, 0];
     }
-    let mut out = [0u8; 4];
-    for c in 0..3 {
-        let sc = src[c] as f32 / 255.0;
-        let dc = dst[c] as f32 / 255.0;
-        out[c] = (((sc * sa + dc * da * (1.0 - sa)) / oa) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-    }
-    out[3] = (oa * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-    out
+    let half = oa / 2;
+    [
+        ((src[0] as u32 * sa + dst[0] as u32 * da_scaled + half) / oa).min(255) as u8,
+        ((src[1] as u32 * sa + dst[1] as u32 * da_scaled + half) / oa).min(255) as u8,
+        ((src[2] as u32 * sa + dst[2] as u32 * da_scaled + half) / oa).min(255) as u8,
+        oa.min(255) as u8,
+    ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::png_io::read_png_rgba;
+
+    #[test]
+    fn cow_undo_redo_shares_unmodified_tiles() {
+        let mut doc = Document::new_blank();
+        doc.set_pixel_layer(0, 10, 10, [0xff, 0x00, 0x00, 0xff]);
+        doc.set_pixel_layer(0, 300, 300, [0x00, 0xff, 0x00, 0xff]);
+
+        let tile_a_ptr = match &doc.layers[0].data {
+            LayerData::Raster { tiles } => Arc::as_ptr(tiles.get(&(0, 0)).unwrap()),
+            _ => unreachable!(),
+        };
+        let tile_b_ptr = match &doc.layers[0].data {
+            LayerData::Raster { tiles } => Arc::as_ptr(tiles.get(&(1, 1)).unwrap()),
+            _ => unreachable!(),
+        };
+
+        doc.push_undo();
+        // Modify only tile (0,0)
+        doc.set_pixel_layer(0, 10, 10, [0x00, 0x00, 0xff, 0xff]);
+
+        let (after_a, after_b) = match &doc.layers[0].data {
+            LayerData::Raster { tiles } => (
+                Arc::as_ptr(tiles.get(&(0, 0)).unwrap()),
+                Arc::as_ptr(tiles.get(&(1, 1)).unwrap()),
+            ),
+            _ => unreachable!(),
+        };
+        assert_ne!(tile_a_ptr, after_a, "modified tile should copy-on-write");
+        assert_eq!(tile_b_ptr, after_b, "unmodified tile should share Arc allocation");
+
+        assert!(doc.undo());
+        assert_eq!(doc.get_pixel_layer(0, 10, 10), [0xff, 0x00, 0x00, 0xff]);
+        assert!(doc.redo());
+        assert_eq!(doc.get_pixel_layer(0, 10, 10), [0x00, 0x00, 0xff, 0xff]);
+    }
 
     #[test]
     fn traw_and_png_round_trip() {
@@ -1022,5 +1275,18 @@ mod tests {
         assert_eq!((ireg.w, ireg.h), (64, 64));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sample_composited_respects_visibility_and_opacity() {
+        let mut doc = Document::new_blank();
+        doc.set_pixel_layer(0, 5, 5, [0x00, 0x00, 0xff, 0xff]);
+        doc.add_raster_layer();
+        doc.set_pixel_layer(1, 5, 5, [0xff, 0x00, 0x00, 0xff]);
+        doc.layers[1].visible = false;
+        assert_eq!(doc.sample_composited(5, 5), [0x00, 0x00, 0xff, 0xff]);
+
+        doc.layers[1].visible = true;
+        assert_eq!(doc.sample_composited(5, 5), [0xff, 0x00, 0x00, 0xff]);
     }
 }
