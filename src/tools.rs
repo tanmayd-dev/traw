@@ -1,11 +1,11 @@
 //! Drawing tools (`src/tools.rs`):
-//! - Pressure/tilt-sensitive soft/hard brush & eraser
-//! - Bounded scanline/BFS flood fill with tolerance
-//! - Vector shape rasterizer (Line, Arrow, Rect, Ellipse, Polyline) into sparse tiles
+//! - Tile-direct pressure/tilt-sensitive anti-aliased brush & eraser
+//! - Fast scanline flood fill with flat visited array and tolerance
+//! - Vector shape rasterizer (Line, Arrow, Rect, Ellipse, Polyline + closed fill) into CoW sparse tiles
 
-use crate::config::TILE_SIZE_I32;
-use crate::doc::{blend_rgba, world_to_tile, Document, Tile, TileKey, VectorKind, VectorObj};
-use std::collections::{HashMap, HashSet, VecDeque};
+use crate::config::{TILE_SIZE, TILE_SIZE_I32};
+use crate::doc::{Document, LayerData, Tile, TileKey, TileMap, VectorKind, VectorObj};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
@@ -110,10 +110,39 @@ impl ShapeKind {
     }
 }
 
-/// Stamp a single anti-aliased brush dab with optional stylus pressure & tilt ellipticity.
-pub fn stamp_dab(
-    doc: &mut Document,
-    layer_idx: usize,
+/// Constrain a shape drag endpoint when `Shift` is held:
+/// - Rect / Ellipse: square / circle
+/// - Line / Arrow: snap angle to nearest 45° increment
+pub fn constrain_shape_end(kind: VectorKind, start: [f32; 2], end: [f32; 2]) -> [f32; 2] {
+    let dx = end[0] - start[0];
+    let dy = end[1] - start[1];
+    match kind {
+        VectorKind::Rect | VectorKind::Ellipse => {
+            let side = dx.abs().max(dy.abs());
+            let sx = if dx < 0.0 { -1.0 } else { 1.0 };
+            let sy = if dy < 0.0 { -1.0 } else { 1.0 };
+            [start[0] + sx * side, start[1] + sy * side]
+        }
+        VectorKind::Line | VectorKind::Arrow => {
+            let len = (dx * dx + dy * dy).sqrt();
+            if len < 1e-4 {
+                return end;
+            }
+            let ang = dy.atan2(dx);
+            let step = std::f32::consts::FRAC_PI_4;
+            let snapped = (ang / step).round() * step;
+            [start[0] + snapped.cos() * len, start[1] + snapped.sin() * len]
+        }
+        VectorKind::Polyline => end,
+    }
+}
+
+/// Stamp a single anti-aliased brush dab directly into overlapping tiles.
+/// Looks up each touched tile once (via `Arc::make_mut`) instead of per-pixel hashing.
+#[allow(clippy::too_many_arguments)]
+fn stamp_dab_tiles(
+    tiles: &mut TileMap,
+    ver: u64,
     wx: f32,
     wy: f32,
     radius: f32,
@@ -133,34 +162,77 @@ pub fn stamp_dab(
     let x1 = wx.ceil() as i32 + pad;
     let y1 = wy.ceil() as i32 + pad;
 
-    for py in y0..=y1 {
-        for px in x0..=x1 {
-            let dx = px as f32 + 0.5 - wx;
-            let dy = py as f32 + 0.5 - wy;
-            let rx = dx * ca + dy * sa;
-            let ry = -dx * sa + dy * ca;
-            let dist = ((rx / elong) * (rx / elong) + ry * ry).sqrt();
-            if dist <= r + 0.6 {
-                let coverage = if dist <= r - 0.6 {
-                    1.0
-                } else {
-                    ((r + 0.6 - dist) / 1.2).clamp(0.0, 1.0)
-                };
-                let a = (color[3] as f32 * coverage).round().clamp(0.0, 255.0) as u8;
-                if a == 0 {
-                    continue;
+    let tx0 = x0.div_euclid(TILE_SIZE_I32);
+    let ty0 = y0.div_euclid(TILE_SIZE_I32);
+    let tx1 = x1.div_euclid(TILE_SIZE_I32);
+    let ty1 = y1.div_euclid(TILE_SIZE_I32);
+
+    let inv_elong = 1.0 / elong;
+    let r_plus = r + 0.6;
+    let r_minus = r - 0.6;
+    let ca_f = color[3] as f32;
+
+    for ty in ty0..=ty1 {
+        let base_y = ty * TILE_SIZE_I32;
+        let iy0 = y0.max(base_y);
+        let iy1 = y1.min(base_y + TILE_SIZE_I32 - 1);
+        for tx in tx0..=tx1 {
+            let base_x = tx * TILE_SIZE_I32;
+            let ix0 = x0.max(base_x);
+            let ix1 = x1.min(base_x + TILE_SIZE_I32 - 1);
+            let key = (tx, ty);
+
+            // For eraser, skip allocating non-existent empty tiles.
+            if eraser && !tiles.contains_key(&key) {
+                continue;
+            }
+            let arc_tile = if eraser {
+                tiles.get_mut(&key).unwrap()
+            } else {
+                tiles.entry(key).or_insert_with(|| Arc::new(Tile::new(ver)))
+            };
+            let tile = Arc::make_mut(arc_tile);
+            let mut touched = false;
+
+            for py in iy0..=iy1 {
+                let ly = (py - base_y) as usize;
+                let dy = py as f32 + 0.5 - wy;
+                let dy_sa = dy * sa;
+                let dy_ca = dy * ca;
+                for px in ix0..=ix1 {
+                    let dx = px as f32 + 0.5 - wx;
+                    let rx = (dx * ca + dy_sa) * inv_elong;
+                    let ry = -dx * sa + dy_ca;
+                    let dist = (rx * rx + ry * ry).sqrt();
+                    if dist <= r_plus {
+                        let coverage = if dist <= r_minus {
+                            1.0
+                        } else {
+                            ((r_plus - dist) / 1.2).clamp(0.0, 1.0)
+                        };
+                        let a = (ca_f * coverage + 0.5).clamp(0.0, 255.0) as u8;
+                        if a == 0 {
+                            continue;
+                        }
+                        let lx = (px - base_x) as usize;
+                        if eraser {
+                            tile.erase_px(lx, ly, a);
+                        } else {
+                            tile.blend_px(lx, ly, [color[0], color[1], color[2], a]);
+                        }
+                        touched = true;
+                    }
                 }
-                if eraser {
-                    doc.erase_pixel_layer(layer_idx, px, py, a);
-                } else {
-                    doc.blend_pixel_layer(layer_idx, px, py, [color[0], color[1], color[2], a]);
-                }
+            }
+            if touched {
+                tile.version = ver;
             }
         }
     }
 }
 
 /// Interpolate a smooth brush stroke segment between two points.
+/// When `include_start` is false, skips `i = 0` so connected segments don't double-stamp joints.
 #[allow(clippy::too_many_arguments)]
 pub fn stroke_segment(
     doc: &mut Document,
@@ -176,23 +248,34 @@ pub fn stroke_segment(
     p1: f32,
     tilt: [f32; 2],
     eraser: bool,
+    include_start: bool,
 ) {
+    let ver = doc.version.wrapping_add(1).max(1);
+    let Some(layer) = doc.layers.get_mut(layer_idx) else {
+        return;
+    };
+    let LayerData::Raster { tiles } = &mut layer.data else {
+        return;
+    };
+
     let dx = x1 - x0;
     let dy = y1 - y0;
     let dist = (dx * dx + dy * dy).sqrt();
-    let step = (base_size * 0.2).max(1.0);
+    let step = (base_size * 0.22).max(1.0);
     let steps = (dist / step).ceil().max(1.0) as usize;
+    let start_i = if include_start || dist < 1e-3 { 0 } else { 1 };
 
-    for i in 0..=steps {
-        let t = if steps == 0 { 1.0 } else { i as f32 / steps as f32 };
+    for i in start_i..=steps {
+        let t = i as f32 / steps as f32;
         let x = x0 + dx * t;
         let y = y0 + dy * t;
         let p = (p0 + (p1 - p0) * t).clamp(0.05, 1.0);
         let r = (base_size * 0.5 * (0.2 + 0.8 * p)).max(0.6);
-        let a = (color[3] as f32 * opacity * (0.35 + 0.65 * p)).round().clamp(0.0, 255.0) as u8;
-        stamp_dab(doc, layer_idx, x, y, r, [color[0], color[1], color[2], a], eraser, tilt);
+        let a = (color[3] as f32 * opacity * (0.35 + 0.65 * p) + 0.5)
+            .clamp(0.0, 255.0) as u8;
+        stamp_dab_tiles(tiles, ver, x, y, r, [color[0], color[1], color[2], a], eraser, tilt);
     }
-    doc.bump_version();
+    doc.version = ver;
 }
 
 #[inline]
@@ -203,8 +286,8 @@ fn color_close(a: [u8; 4], b: [u8; 4], tol: i32) -> bool {
         && (a[3] as i32 - b[3] as i32).abs() <= tol
 }
 
-/// Bounded flood fill on a raster layer. Uses the export region or content bounds (+ margin)
-/// so clicking empty space on an infinite canvas never runs away forever.
+/// Fast bounded scanline flood fill on a raster layer using a flat visited bitset.
+/// Bounds use the export region or content bounds (+ margin) so empty space never runs away.
 pub fn flood_fill(
     doc: &mut Document,
     layer_idx: usize,
@@ -225,81 +308,148 @@ pub fn flood_fill(
     let max_x = bounds[2].max(start_x);
     let max_y = bounds[3].max(start_y);
 
+    let width = (max_x - min_x + 1).max(1) as usize;
+    let height = (max_y - min_y + 1).max(1) as usize;
+
     let target = doc.get_pixel_layer(layer_idx, start_x, start_y);
     let tol = tolerance as i32;
     if color_close(target, fill_color, 1) {
         return 0;
     }
 
-    let mut q = VecDeque::new();
-    let mut visited = HashSet::new();
-    q.push_back((start_x, start_y));
-    visited.insert((start_x, start_y));
+    // Safety cap on visited array memory for extreme canvas bounds
+    if width.saturating_mul(height) > 16_000_000 {
+        return 0;
+    }
 
-    let max_pixels = 300_000usize;
+    let ver = doc.version.wrapping_add(1).max(1);
+    let Some(layer) = doc.layers.get_mut(layer_idx) else {
+        return 0;
+    };
+    let LayerData::Raster { tiles } = &mut layer.data else {
+        return 0;
+    };
+
+    let get_px = |tiles: &TileMap, wx: i32, wy: i32| -> [u8; 4] {
+        let tx = wx.div_euclid(TILE_SIZE_I32);
+        let ty = wy.div_euclid(TILE_SIZE_I32);
+        let lx = wx.rem_euclid(TILE_SIZE_I32) as usize;
+        let ly = wy.rem_euclid(TILE_SIZE_I32) as usize;
+        tiles
+            .get(&(tx, ty))
+            .map(|t| t.get_px(lx, ly))
+            .unwrap_or([0, 0, 0, 0])
+    };
+
+    let set_px = |tiles: &mut TileMap, wx: i32, wy: i32, col: [u8; 4]| {
+        let tx = wx.div_euclid(TILE_SIZE_I32);
+        let ty = wy.div_euclid(TILE_SIZE_I32);
+        let lx = wx.rem_euclid(TILE_SIZE_I32) as usize;
+        let ly = wy.rem_euclid(TILE_SIZE_I32) as usize;
+        let arc_tile = tiles.entry((tx, ty)).or_insert_with(|| Arc::new(Tile::new(ver)));
+        let tile = Arc::make_mut(arc_tile);
+        tile.set_px(lx, ly, col);
+        tile.version = ver;
+    };
+
+    let mut visited = vec![0u8; width * height];
+    let mut stack = vec![(start_x, start_y)];
+    let max_pixels = 500_000usize;
     let mut filled = 0usize;
 
-    while let Some((x, y)) = q.pop_front() {
+    while let Some((sx, sy)) = stack.pop() {
         if filled >= max_pixels {
             break;
         }
-        let cur = doc.get_pixel_layer(layer_idx, x, y);
-        if !color_close(cur, target, tol) {
+        let vy = (sy - min_y) as usize;
+        let vx_s = (sx - min_x) as usize;
+        if visited[vy * width + vx_s] != 0 {
             continue;
         }
-        doc.set_pixel_layer(layer_idx, x, y, fill_color);
-        filled += 1;
+        if !color_close(get_px(tiles, sx, sy), target, tol) {
+            continue;
+        }
 
-        for (nx, ny) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
-            if nx >= min_x && nx <= max_x && ny >= min_y && ny <= max_y && visited.insert((nx, ny)) {
-                q.push_back((nx, ny));
+        // Expand left
+        let mut lx = sx;
+        while lx > min_x {
+            let vidx = vy * width + (lx - 1 - min_x) as usize;
+            if visited[vidx] != 0 || !color_close(get_px(tiles, lx - 1, sy), target, tol) {
+                break;
+            }
+            lx -= 1;
+        }
+
+        // Expand right
+        let mut rx = sx;
+        while rx < max_x {
+            let vidx = vy * width + (rx + 1 - min_x) as usize;
+            if visited[vidx] != 0 || !color_close(get_px(tiles, rx + 1, sy), target, tol) {
+                break;
+            }
+            rx += 1;
+        }
+
+        // Fill span and queue neighbors above/below
+        let mut above_open = false;
+        let mut below_open = false;
+        for x in lx..=rx {
+            let vx = (x - min_x) as usize;
+            visited[vy * width + vx] = 1;
+            set_px(tiles, x, sy, fill_color);
+            filled += 1;
+
+            if sy > min_y {
+                let up_idx = (vy - 1) * width + vx;
+                let matches = visited[up_idx] == 0 && color_close(get_px(tiles, x, sy - 1), target, tol);
+                if matches && !above_open {
+                    stack.push((x, sy - 1));
+                    above_open = true;
+                } else if !matches {
+                    above_open = false;
+                }
+            }
+            if sy < max_y {
+                let dn_idx = (vy + 1) * width + vx;
+                let matches = visited[dn_idx] == 0 && color_close(get_px(tiles, x, sy + 1), target, tol);
+                if matches && !below_open {
+                    stack.push((x, sy + 1));
+                    below_open = true;
+                } else if !matches {
+                    below_open = false;
+                }
             }
         }
     }
 
     if filled > 0 {
-        doc.bump_version();
+        doc.version = ver;
     }
     filled
 }
 
-// --- Vector object rasterizer into sparse tile map ---
+// --- Vector object rasterizer into sparse CoW tile map ---
 
-#[inline]
-fn blend_tile_px(tiles: &mut HashMap<TileKey, Tile>, wx: i32, wy: i32, col: [u8; 4], ver: u64) {
+fn blend_tile_px(tiles: &mut TileMap, wx: i32, wy: i32, col: [u8; 4], ver: u64) {
     if col[3] == 0 {
         return;
     }
-    let (key, lx, ly) = world_to_tile(wx, wy);
-    let tile = tiles.entry(key).or_insert_with(|| Tile::new(ver));
-    let dst = tile.get_px(lx, ly);
-    tile.set_px(lx, ly, blend_rgba(dst, col));
+    let tx = wx.div_euclid(TILE_SIZE_I32);
+    let ty = wy.div_euclid(TILE_SIZE_I32);
+    let lx = wx.rem_euclid(TILE_SIZE_I32) as usize;
+    let ly = wy.rem_euclid(TILE_SIZE_I32) as usize;
+    let arc_tile = tiles.entry((tx, ty)).or_insert_with(|| Arc::new(Tile::new(ver)));
+    let tile = Arc::make_mut(arc_tile);
+    tile.blend_px(lx, ly, col);
     tile.version = ver;
 }
 
-fn draw_disc(tiles: &mut HashMap<TileKey, Tile>, cx: f32, cy: f32, r: f32, col: [u8; 4], ver: u64) {
-    let rad = r.max(0.6);
-    let pad = rad.ceil() as i32 + 1;
-    let x0 = cx.floor() as i32 - pad;
-    let y0 = cy.floor() as i32 - pad;
-    let x1 = cx.ceil() as i32 + pad;
-    let y1 = cy.ceil() as i32 + pad;
-    for y in y0..=y1 {
-        for x in x0..=x1 {
-            let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
-            if d <= rad + 0.5 {
-                let cov = if d <= rad - 0.5 { 1.0 } else { (rad + 0.5 - d).clamp(0.0, 1.0) };
-                let a = (col[3] as f32 * cov).round() as u8;
-                if a > 0 {
-                    blend_tile_px(tiles, x, y, [col[0], col[1], col[2], a], ver);
-                }
-            }
-        }
-    }
+fn draw_disc(tiles: &mut TileMap, cx: f32, cy: f32, r: f32, col: [u8; 4], ver: u64) {
+    stamp_dab_tiles(tiles, ver, cx, cy, r, col, false, [0.0, 0.0]);
 }
 
 fn draw_line(
-    tiles: &mut HashMap<TileKey, Tile>,
+    tiles: &mut TileMap,
     x0: f32,
     y0: f32,
     x1: f32,
@@ -320,7 +470,57 @@ fn draw_line(
     }
 }
 
-pub fn rasterize_vector_obj(obj: &VectorObj, tiles: &mut HashMap<TileKey, Tile>, ver: u64) {
+/// Even-odd scanline polygon fill for closed polylines.
+fn fill_polygon(tiles: &mut TileMap, pts: &[[f32; 2]], fill: [u8; 4], ver: u64) {
+    if pts.len() < 3 || fill[3] == 0 {
+        return;
+    }
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for p in pts {
+        min_y = min_y.min(p[1]);
+        max_y = max_y.max(p[1]);
+    }
+    let y0 = min_y.floor() as i32;
+    let y1 = max_y.ceil() as i32;
+    let mut xs = Vec::with_capacity(pts.len());
+    let n = pts.len();
+    for y in y0..=y1 {
+        let sy = y as f32 + 0.5;
+        xs.clear();
+        for i in 0..n {
+            let a = pts[i];
+            let b = pts[(i + 1) % n];
+            if (a[1] <= sy && b[1] > sy) || (b[1] <= sy && a[1] > sy) {
+                let t = (sy - a[1]) / (b[1] - a[1]);
+                xs.push(a[0] + t * (b[0] - a[0]));
+            }
+        }
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        for pair in xs.chunks_exact(2) {
+            let x_start = pair[0].floor() as i32;
+            let x_end = pair[1].ceil() as i32;
+            let ty = y.div_euclid(TILE_SIZE_I32);
+            let ly = y.rem_euclid(TILE_SIZE_I32) as usize;
+            let tx0 = x_start.div_euclid(TILE_SIZE_I32);
+            let tx1 = x_end.div_euclid(TILE_SIZE_I32);
+            for tx in tx0..=tx1 {
+                let base_x = tx * TILE_SIZE_I32;
+                let ix0 = x_start.max(base_x);
+                let ix1 = x_end.min(base_x + TILE_SIZE_I32 - 1);
+                let arc_tile = tiles.entry((tx, ty)).or_insert_with(|| Arc::new(Tile::new(ver)));
+                let tile = Arc::make_mut(arc_tile);
+                for x in ix0..=ix1 {
+                    let lx = (x - base_x) as usize;
+                    tile.blend_px(lx, ly, fill);
+                }
+                tile.version = ver;
+            }
+        }
+    }
+}
+
+pub fn rasterize_vector_obj(obj: &VectorObj, tiles: &mut TileMap, ver: u64) {
     if obj.points.is_empty() {
         return;
     }
@@ -354,9 +554,32 @@ pub fn rasterize_vector_obj(obj: &VectorObj, tiles: &mut HashMap<TileKey, Tile>,
                 let x1 = obj.points[0][0].max(obj.points[1][0]);
                 let y1 = obj.points[0][1].max(obj.points[1][1]);
                 if let Some(fill) = obj.fill_color {
-                    for y in (y0.floor() as i32)..=(y1.ceil() as i32) {
-                        for x in (x0.floor() as i32)..=(x1.ceil() as i32) {
-                            blend_tile_px(tiles, x, y, fill, ver);
+                    let iy0 = y0.floor() as i32;
+                    let iy1 = y1.ceil() as i32;
+                    let ix0 = x0.floor() as i32;
+                    let ix1 = x1.ceil() as i32;
+                    let ty0 = iy0.div_euclid(TILE_SIZE_I32);
+                    let ty1 = iy1.div_euclid(TILE_SIZE_I32);
+                    let tx0 = ix0.div_euclid(TILE_SIZE_I32);
+                    let tx1 = ix1.div_euclid(TILE_SIZE_I32);
+                    for ty in ty0..=ty1 {
+                        let base_y = ty * TILE_SIZE_I32;
+                        let ry0 = iy0.max(base_y);
+                        let ry1 = iy1.min(base_y + TILE_SIZE_I32 - 1);
+                        for tx in tx0..=tx1 {
+                            let base_x = tx * TILE_SIZE_I32;
+                            let rx0 = ix0.max(base_x);
+                            let rx1 = ix1.min(base_x + TILE_SIZE_I32 - 1);
+                            let arc_tile = tiles.entry((tx, ty)).or_insert_with(|| Arc::new(Tile::new(ver)));
+                            let tile = Arc::make_mut(arc_tile);
+                            for y in ry0..=ry1 {
+                                let ly = (y - base_y) as usize;
+                                for x in rx0..=rx1 {
+                                    let lx = (x - base_x) as usize;
+                                    tile.blend_px(lx, ly, fill);
+                                }
+                            }
+                            tile.version = ver;
                         }
                     }
                 }
@@ -410,16 +633,48 @@ pub fn rasterize_vector_obj(obj: &VectorObj, tiles: &mut HashMap<TileKey, Tile>,
         }
         VectorKind::Polyline => {
             if obj.points.len() == 1 {
-                draw_disc(tiles, obj.points[0][0], obj.points[0][1], obj.stroke_width * 0.6, obj.stroke_color, ver);
+                draw_disc(
+                    tiles,
+                    obj.points[0][0],
+                    obj.points[0][1],
+                    obj.stroke_width * 0.6,
+                    obj.stroke_color,
+                    ver,
+                );
                 return;
             }
-            for w in obj.points.windows(2) {
-                draw_line(tiles, w[0][0], w[0][1], w[1][0], w[1][1], obj.stroke_width, obj.stroke_color, ver);
-            }
             if obj.closed && obj.points.len() >= 3 {
-                let first = obj.points[0];
-                let last = *obj.points.last().unwrap();
-                draw_line(tiles, last[0], last[1], first[0], first[1], obj.stroke_width, obj.stroke_color, ver);
+                if let Some(fill) = obj.fill_color {
+                    fill_polygon(tiles, &obj.points, fill, ver);
+                }
+            }
+            if obj.stroke_color[3] > 0 {
+                for w in obj.points.windows(2) {
+                    draw_line(
+                        tiles,
+                        w[0][0],
+                        w[0][1],
+                        w[1][0],
+                        w[1][1],
+                        obj.stroke_width,
+                        obj.stroke_color,
+                        ver,
+                    );
+                }
+                if obj.closed && obj.points.len() >= 3 {
+                    let first = obj.points[0];
+                    let last = *obj.points.last().unwrap();
+                    draw_line(
+                        tiles,
+                        last[0],
+                        last[1],
+                        first[0],
+                        first[1],
+                        obj.stroke_width,
+                        obj.stroke_color,
+                        ver,
+                    );
+                }
             }
         }
     }
@@ -428,10 +683,62 @@ pub fn rasterize_vector_obj(obj: &VectorObj, tiles: &mut HashMap<TileKey, Tile>,
 /// Returns the world-space integer rect covered by a tile key.
 #[allow(dead_code)]
 pub fn tile_world_rect(key: TileKey) -> [f32; 4] {
+    let _ = TILE_SIZE;
     [
         (key.0 * TILE_SIZE_I32) as f32,
         (key.1 * TILE_SIZE_I32) as f32,
         TILE_SIZE_I32 as f32,
         TILE_SIZE_I32 as f32,
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scanline_flood_fill_stays_inside_border() {
+        let mut doc = Document::new_blank();
+        let wall = [0xff, 0xff, 0xff, 0xff];
+        let fill = [0x8b, 0xe9, 0xfd, 0xff];
+        // Draw a 10x10 hollow square from (0,0) to (10,10)
+        for i in 0..=10 {
+            doc.set_pixel_layer(0, i, 0, wall);
+            doc.set_pixel_layer(0, i, 10, wall);
+            doc.set_pixel_layer(0, 0, i, wall);
+            doc.set_pixel_layer(0, 10, i, wall);
+        }
+        let n = flood_fill(&mut doc, 0, 5, 5, fill, 0);
+        assert_eq!(n, 9 * 9);
+        assert_eq!(doc.get_pixel_layer(0, 5, 5), fill);
+        assert_eq!(doc.get_pixel_layer(0, 0, 0), wall);
+        assert_eq!(doc.get_pixel_layer(0, -1, 5), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn closed_polyline_fill_rasterizes_interior() {
+        let mut tiles: TileMap = TileMap::new();
+        let obj = VectorObj {
+            kind: VectorKind::Polyline,
+            points: vec![[10.0, 10.0], [50.0, 10.0], [50.0, 50.0], [10.0, 50.0]],
+            stroke_color: [0xff, 0x00, 0x00, 0xff],
+            stroke_width: 2.0,
+            fill_color: Some([0x00, 0xff, 0x00, 0xff]),
+            closed: true,
+        };
+        rasterize_vector_obj(&obj, &mut tiles, 1);
+        let t = tiles.get(&(0, 0)).expect("expected tile (0,0)");
+        assert_eq!(t.get_px(30, 30), [0x00, 0xff, 0x00, 0xff]);
+    }
+
+    #[test]
+    fn shift_constrain_square_and_45deg() {
+        assert_eq!(
+            constrain_shape_end(VectorKind::Rect, [10.0, 10.0], [30.0, 20.0]),
+            [30.0, 30.0]
+        );
+        let p = constrain_shape_end(VectorKind::Line, [0.0, 0.0], [100.0, 10.0]);
+        assert!((p[1]).abs() < 0.01);
+        assert!((p[0] - (100.0_f32.hypot(10.0))).abs() < 0.01);
+    }
 }
