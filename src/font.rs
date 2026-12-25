@@ -83,19 +83,30 @@ impl<'a> Surface<'a> {
             return;
         }
         let idx = ((y * self.w + x) * 4) as usize;
-        let sa = col[3] as f32 / 255.0;
-        let da = self.pixels[idx + 3] as f32 / 255.0;
-        let oa = sa + da * (1.0 - sa);
-        if oa <= 1e-6 {
+        let sa = col[3] as u32;
+        if sa == 255 {
+            self.pixels[idx..idx + 4].copy_from_slice(&col);
             return;
         }
-        for c in 0..3 {
-            let sc = col[c] as f32 / 255.0;
-            let dc = self.pixels[idx + c] as f32 / 255.0;
-            let oc = (sc * sa + dc * da * (1.0 - sa)) / oa;
-            self.pixels[idx + c] = (oc * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        let da = self.pixels[idx + 3] as u32;
+        if da == 0 {
+            self.pixels[idx..idx + 4].copy_from_slice(&col);
+            return;
         }
-        self.pixels[idx + 3] = (oa * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        let inv_sa = 255 - sa;
+        let out_a = sa + (da * inv_sa + 127) / 255;
+        if out_a == 0 {
+            self.pixels[idx..idx + 4].copy_from_slice(&[0, 0, 0, 0]);
+            return;
+        }
+        let da_scaled = (da * inv_sa + 127) / 255;
+        for c in 0..3 {
+            let sc = col[c] as u32;
+            let dc = self.pixels[idx + c] as u32;
+            let oc = (sc * sa + dc * da_scaled + out_a / 2) / out_a;
+            self.pixels[idx + c] = oc.min(255) as u8;
+        }
+        self.pixels[idx + 3] = out_a.min(255) as u8;
     }
 
     pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, col: [u8; 4]) {
@@ -107,20 +118,56 @@ impl<'a> Surface<'a> {
             return;
         }
         if col[3] == 255 {
+            let span = (x1 - x0) as usize;
+            for py in y0..y1 {
+                let row = ((py * self.w + x0) * 4) as usize;
+                for px in 0..span {
+                    let i = row + px * 4;
+                    self.pixels[i..i + 4].copy_from_slice(&col);
+                }
+            }
+        } else {
+            let sa = col[3] as u32;
+            let inv_sa = 255 - sa;
             for py in y0..y1 {
                 let row = ((py * self.w + x0) * 4) as usize;
                 for px in 0..(x1 - x0) as usize {
                     let i = row + px * 4;
-                    self.pixels[i] = col[0];
-                    self.pixels[i + 1] = col[1];
-                    self.pixels[i + 2] = col[2];
-                    self.pixels[i + 3] = 255;
+                    let da = self.pixels[i + 3] as u32;
+                    if da == 0 {
+                        self.pixels[i..i + 4].copy_from_slice(&col);
+                    } else {
+                        let da_scaled = (da * inv_sa + 127) / 255;
+                        let out_a = sa + da_scaled;
+                        for c in 0..3 {
+                            let oc = (col[c] as u32 * sa + self.pixels[i + c] as u32 * da_scaled + out_a / 2) / out_a;
+                            self.pixels[i + c] = oc.min(255) as u8;
+                        }
+                        self.pixels[i + 3] = out_a.min(255) as u8;
+                    }
                 }
             }
-        } else {
-            for py in y0..y1 {
-                for px in x0..x1 {
-                    self.blend_px(px, py, col);
+        }
+    }
+
+    pub fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, col: [u8; 4]) {
+        let rad = r.max(0.5);
+        let pad = rad.ceil() as i32 + 1;
+        let x0 = (cx.floor() as i32 - pad).max(0);
+        let y0 = (cy.floor() as i32 - pad).max(0);
+        let x1 = (cx.ceil() as i32 + pad).min(self.w - 1);
+        let y1 = (cy.ceil() as i32 + pad).min(self.h - 1);
+        for py in y0..=y1 {
+            for px in x0..=x1 {
+                let dx = px as f32 + 0.5 - cx;
+                let dy = py as f32 + 0.5 - cy;
+                let d = (dx * dx + dy * dy).sqrt();
+                if d <= rad + 0.5 {
+                    let cov = if d <= rad - 0.5 { 1.0 } else { (rad + 0.5 - d).clamp(0.0, 1.0) };
+                    let a = (col[3] as f32 * cov + 0.5).clamp(0.0, 255.0) as u8;
+                    if a > 0 {
+                        self.blend_px(px, py, [col[0], col[1], col[2], a]);
+                    }
                 }
             }
         }
@@ -149,6 +196,22 @@ impl<'a> Surface<'a> {
                 }
             }
             cx += 6 * s;
+        }
+    }
+
+    pub fn draw_text_clipped(&mut self, text: &str, x: i32, y: i32, max_w: i32, scale: i32, col: [u8; 4]) {
+        let s = scale.max(1);
+        let char_w = 6 * s;
+        if max_w < char_w {
+            return;
+        }
+        let max_chars = ((max_w + s) / char_w).max(0) as usize;
+        let count = text.chars().count();
+        if count <= max_chars {
+            self.draw_text(text, x, y, s, col);
+        } else {
+            let slice: String = text.chars().take(max_chars).collect();
+            self.draw_text(&slice, x, y, s, col);
         }
     }
 

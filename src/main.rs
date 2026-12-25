@@ -33,6 +33,7 @@ struct State {
     seat: Option<wl_seat::WlSeat>,
     tablet_mgr: Option<zwp_tablet_manager_v2::ZwpTabletManagerV2>,
     _tablet_seat: Option<zwp_tablet_seat_v2::ZwpTabletSeatV2>,
+    tablet_tools: Vec<zwp_tablet_tool_v2::ZwpTabletToolV2>,
     wl_surface: Option<wl_surface::WlSurface>,
     xdg_surface: Option<xdg_surface::XdgSurface>,
     xdg_toplevel: Option<xdg_toplevel::XdgToplevel>,
@@ -173,13 +174,21 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                         state.app.on_pointer_down(state.pointer_pos[0], state.pointer_pos[1], button, 1.0);
                     }
                     WEnum::Value(wl_pointer::ButtonState::Released) => {
-                        state.app.on_pointer_up();
+                        state.app.on_pointer_up(Some(button));
                     }
                     _ => {}
                 }
             }
-            wl_pointer::Event::Axis { axis: WEnum::Value(wl_pointer::Axis::VerticalScroll), value, .. } => {
-                state.app.on_scroll(value as f32 / 15.0);
+            wl_pointer::Event::Axis { axis, value, .. } => {
+                match axis {
+                    WEnum::Value(wl_pointer::Axis::VerticalScroll) => {
+                        state.app.on_scroll(value as f32 / 15.0);
+                    }
+                    WEnum::Value(wl_pointer::Axis::HorizontalScroll) => {
+                        state.app.on_scroll_h(value as f32 / 15.0);
+                    }
+                    _ => {}
+                }
             }
             _ => {}
         }
@@ -218,6 +227,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                     state.app.shift_held = xs.mod_name_is_active(xkb::MOD_NAME_SHIFT, xkb::STATE_MODS_EFFECTIVE);
                 }
             }
+            wl_keyboard::Event::Leave { .. } => {
+                // Prevent stuck modifiers when focus switches away (e.g. Alt-Tab while holding Space/Ctrl).
+                state.app.clear_modifiers();
+            }
             _ => {}
         }
     }
@@ -232,8 +245,7 @@ impl Dispatch<zwp_tablet_manager_v2::ZwpTabletManagerV2, ()> for State {
 impl Dispatch<zwp_tablet_seat_v2::ZwpTabletSeatV2, ()> for State {
     fn event(state: &mut Self, _: &zwp_tablet_seat_v2::ZwpTabletSeatV2, event: zwp_tablet_seat_v2::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         if let zwp_tablet_seat_v2::Event::ToolAdded { id } = event {
-            // Keep tool handle alive via proxy; events dispatch on State.
-            let _ = id;
+            state.tablet_tools.push(id);
             state.app.set_status("TABLET STYLUS CONNECTED");
         }
     }
@@ -283,7 +295,7 @@ impl Dispatch<zwp_tablet_tool_v2::ZwpTabletToolV2, ()> for State {
                 state.app.on_pointer_down(state.pointer_pos[0], state.pointer_pos[1], 272, p);
             }
             zwp_tablet_tool_v2::Event::Up => {
-                state.app.on_pointer_up();
+                state.app.on_pointer_up(Some(272));
             }
             zwp_tablet_tool_v2::Event::Button { button, state: btn_state, .. } => {
                 let down = matches!(btn_state, WEnum::Value(zwp_tablet_tool_v2::ButtonState::Pressed));
@@ -293,8 +305,7 @@ impl Dispatch<zwp_tablet_tool_v2::ZwpTabletToolV2, ()> for State {
                     332 => {
                         state.app.tablet.barrel_2 = down;
                         if down {
-                            let p = state.app.tablet.pressure;
-                            state.app.on_pointer_down(state.pointer_pos[0], state.pointer_pos[1], 273, p);
+                            state.app.sample_eyedropper(state.pointer_pos[0], state.pointer_pos[1]);
                         }
                     }
                     _ => {}
@@ -341,6 +352,7 @@ fn main() {
         seat: None,
         tablet_mgr: None,
         _tablet_seat: None,
+        tablet_tools: Vec::new(),
         wl_surface: None,
         xdg_surface: None,
         xdg_toplevel: None,
@@ -363,8 +375,10 @@ fn main() {
     let wl_surface = compositor.create_surface(&qh, ());
     let xdg_surface = wm_base.get_xdg_surface(&wl_surface, &qh, ());
     let xdg_toplevel = xdg_surface.get_toplevel(&qh, ());
-    xdg_toplevel.set_title("traw".to_string());
+    let initial_title = state.app.window_title();
+    xdg_toplevel.set_title(initial_title.clone());
     xdg_toplevel.set_app_id("traw".to_string());
+    state.app.last_title = initial_title;
     wl_surface.commit();
 
     state.wl_surface = Some(wl_surface.clone());
@@ -395,6 +409,13 @@ fn main() {
     loop {
         if state.app.should_quit {
             break;
+        }
+        let title = state.app.window_title();
+        if title != state.app.last_title {
+            if let Some(tl) = &state.xdg_toplevel {
+                tl.set_title(title.clone());
+            }
+            state.app.last_title = title;
         }
         event_queue.flush().ok();
         let _ = event_queue.dispatch_pending(&mut state);

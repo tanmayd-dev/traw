@@ -9,15 +9,16 @@ pub const DEFAULT_WIN_W: i32 = 1280;
 pub const DEFAULT_WIN_H: i32 = 800;
 
 // UI layout dimensions (logical pixels)
-pub const TOOL_RAIL_W: i32 = 52;
-pub const RIGHT_PANEL_W: i32 = 248;
+pub const TOOL_RAIL_W: i32 = 54;
+pub const RIGHT_PANEL_W: i32 = 256;
 pub const STATUS_BAR_H: i32 = 26;
 
 // Unokai-inspired palette (RGBA)
 #[allow(dead_code)]
 pub const COL_BG: [u8; 4] = [0x1c, 0x1d, 0x18, 0xf2];
-pub const COL_PANEL: [u8; 4] = [0x22, 0x24, 0x1d, 0xeb];
+pub const COL_PANEL: [u8; 4] = [0x22, 0x24, 0x1d, 0xee];
 pub const COL_PANEL_ALT: [u8; 4] = [0x2c, 0x2e, 0x25, 0xff];
+pub const COL_PANEL_HOVER: [u8; 4] = [0x38, 0x3b, 0x2f, 0xff];
 pub const COL_BORDER: [u8; 4] = [0x45, 0x47, 0x3b, 0xff];
 pub const COL_TEXT: [u8; 4] = [0xf8, 0xf8, 0xf2, 0xff];
 pub const COL_MUTED: [u8; 4] = [0x92, 0x94, 0x84, 0xff];
@@ -28,6 +29,7 @@ pub const COL_WARN: [u8; 4] = [0xff, 0xb8, 0x6c, 0xff]; // orange
 pub const COL_PINK: [u8; 4] = [0xff, 0x79, 0xc6, 0xff]; // pink
 pub const COL_DANGER: [u8; 4] = [0xff, 0x55, 0x55, 0xff]; // red
 pub const COL_ACTIVE_BG: [u8; 4] = [0x33, 0x3c, 0x3e, 0xff];
+pub const COL_TRACK: [u8; 4] = [0x18, 0x1a, 0x15, 0xff];
 
 // Quick swatch palette (includes the 4 twm scratch-board colors first)
 pub const QUICK_PALETTE: [[u8; 4]; 12] = [

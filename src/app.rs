@@ -2,10 +2,10 @@
 
 use crate::config::{
     DEFAULT_BRUSH_SIZE, DEFAULT_FILL_TOLERANCE, MAX_BRUSH_SIZE, MAX_ZOOM, MIN_BRUSH_SIZE, MIN_ZOOM,
-    QUICK_PALETTE,
+    QUICK_PALETTE, RIGHT_PANEL_W, STATUS_BAR_H, TOOL_RAIL_W,
 };
 use crate::doc::{Document, ExportOptions, LayerData, VectorKind, VectorObj};
-use crate::tools::{flood_fill, stroke_segment, ShapeKind, Tool};
+use crate::tools::{constrain_shape_end, flood_fill, stroke_segment, ShapeKind, Tool};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -43,8 +43,8 @@ impl Camera {
         self.cx = x + w * 0.5;
         self.cy = y + h * 0.5;
         self.rotation = 0.0;
-        let pad_w = (win_w - 380.0).max(200.0);
-        let pad_h = (win_h - 140.0).max(200.0);
+        let pad_w = (win_w - (TOOL_RAIL_W + RIGHT_PANEL_W + 60) as f32).max(200.0);
+        let pad_h = (win_h - (STATUS_BAR_H + 80) as f32).max(200.0);
         let zx = pad_w / w.max(1.0);
         let zy = pad_h / h.max(1.0);
         self.zoom = (zx.min(zy) * 0.85).clamp(MIN_ZOOM, 8.0);
@@ -67,6 +67,15 @@ pub enum GestureMode {
     Rotate,
     MoveLayer,
     ShapeDrag,
+    UiSlider(SliderKind),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SliderKind {
+    BrushSize,
+    BrushOpacity,
+    FillTolerance,
+    LayerOpacity,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -100,7 +109,8 @@ pub struct App {
     pub tool: Tool,
     pub shape_kind: ShapeKind,
     pub shape_fill: bool,
-    pub color_idx: usize,
+    pub color_idx: Option<usize>,
+    pub custom_color: [u8; 4],
     pub brush_size: f32,
     pub brush_opacity: f32,
     pub fill_tolerance: u8,
@@ -117,7 +127,9 @@ pub struct App {
     pub pointer_screen: [f32; 2],
     pub pointer_inside: bool,
     pub button_down: bool,
+    pub active_button: Option<u32>,
     pub tablet: TabletState,
+    pub hover_id: u32,
 
     // Active gesture state
     pub gesture: GestureMode,
@@ -133,6 +145,7 @@ pub struct App {
     pub needs_redraw: bool,
     pub should_quit: bool,
     pub hud_version: u64,
+    pub last_title: String,
 }
 
 impl App {
@@ -154,7 +167,8 @@ impl App {
             tool: Tool::Brush,
             shape_kind: ShapeKind::Rect,
             shape_fill: false,
-            color_idx: 0,
+            color_idx: Some(0),
+            custom_color: QUICK_PALETTE[0],
             brush_size: DEFAULT_BRUSH_SIZE,
             brush_opacity: 1.0,
             fill_tolerance: DEFAULT_FILL_TOLERANCE,
@@ -172,7 +186,9 @@ impl App {
             pointer_screen: [win_w as f32 * 0.5, win_h as f32 * 0.5],
             pointer_inside: false,
             button_down: false,
+            active_button: None,
             tablet: TabletState::default(),
+            hover_id: 0,
             gesture: GestureMode::None,
             last_screen: [0.0, 0.0],
             last_world: [0.0, 0.0],
@@ -180,16 +196,53 @@ impl App {
             drag_start_world: [0.0, 0.0],
             shape_preview: None,
             poly_points: Vec::new(),
-            status_msg: "READY  |  SPACE:PAN  SPACE+CTRL:ZOOM  SPACE+SHIFT:ROTATE".to_string(),
-            status_until: Instant::now() + std::time::Duration::from_secs(6),
+            status_msg: "READY  |  SPACE:PAN  ^Z:UNDO  TAB:ZEN".to_string(),
+            status_until: Instant::now() + std::time::Duration::from_secs(5),
             needs_redraw: true,
             should_quit: false,
             hud_version: 1,
+            last_title: String::new(),
         }
     }
 
+    pub fn window_title(&self) -> String {
+        let star = if self.doc.dirty { "*" } else { "" };
+        format!("traw — {}{}", self.doc.display_name(), star)
+    }
+
     pub fn active_color(&self) -> [u8; 4] {
-        QUICK_PALETTE[self.color_idx % QUICK_PALETTE.len()]
+        self.custom_color
+    }
+
+    pub fn set_palette_color(&mut self, idx: usize) {
+        let i = idx % QUICK_PALETTE.len();
+        self.color_idx = Some(i);
+        self.custom_color = QUICK_PALETTE[i];
+        self.bump_hud();
+    }
+
+    pub fn set_custom_color(&mut self, col: [u8; 4]) {
+        self.custom_color = [col[0], col[1], col[2], 255];
+        self.color_idx = QUICK_PALETTE
+            .iter()
+            .position(|p| p[0] == col[0] && p[1] == col[1] && p[2] == col[2]);
+        self.bump_hud();
+    }
+
+    pub fn pointer_over_ui(&self) -> bool {
+        if !self.show_ui {
+            return false;
+        }
+        let x = self.pointer_screen[0] as i32;
+        let y = self.pointer_screen[1] as i32;
+        x < TOOL_RAIL_W || x >= self.win_w - RIGHT_PANEL_W || y >= self.win_h - STATUS_BAR_H
+    }
+
+    pub fn clear_modifiers(&mut self) {
+        self.ctrl_held = false;
+        self.shift_held = false;
+        self.space_held = false;
+        self.r_held = false;
     }
 
     pub fn bump_hud(&mut self) {
@@ -209,6 +262,22 @@ impl App {
             self.win_h = h;
             self.bump_hud();
         }
+    }
+
+    pub fn step_brush_size(&mut self, bigger: bool) {
+        let cur = self.brush_size;
+        let delta = if cur < 12.0 {
+            1.0
+        } else if cur < 32.0 {
+            2.0
+        } else if cur < 80.0 {
+            4.0
+        } else {
+            8.0
+        };
+        let next = if bigger { cur + delta } else { cur - delta };
+        self.brush_size = next.clamp(MIN_BRUSH_SIZE, MAX_BRUSH_SIZE);
+        self.set_status(format!("SIZE {:.0} PX", self.brush_size));
     }
 
     pub fn reset_or_fit_view(&mut self) {
@@ -309,12 +378,13 @@ impl App {
         let pts = std::mem::take(&mut self.poly_points);
         let idx = self.doc.ensure_active_vector();
         self.doc.push_undo();
+        let col = self.active_color();
         let obj = VectorObj {
             kind: VectorKind::Polyline,
             points: pts,
-            stroke_color: self.active_color(),
+            stroke_color: col,
             stroke_width: self.brush_size,
-            fill_color: if self.shape_fill { Some(self.active_color()) } else { None },
+            fill_color: if self.shape_fill && closed { Some(col) } else { None },
             closed,
         };
         if let Some(layer) = self.doc.layers.get_mut(idx) {
@@ -325,15 +395,38 @@ impl App {
         }
         self.doc.rebuild_vector_caches();
         self.doc.bump_version();
-        self.set_status("VECTOR PATH COMMITTED");
+        self.set_status(if closed {
+            "CLOSED PATH COMMITTED"
+        } else {
+            "VECTOR PATH COMMITTED"
+        });
+    }
+
+    pub fn apply_slider_value(&mut self, kind: SliderKind, frac: f32) {
+        let t = frac.clamp(0.0, 1.0);
+        match kind {
+            SliderKind::BrushSize => {
+                // Quadratic curve feels great: fine control at small sizes, quick jump to large sizes.
+                let val = MIN_BRUSH_SIZE + (MAX_BRUSH_SIZE - MIN_BRUSH_SIZE) * (t * t);
+                self.brush_size = val.round().clamp(MIN_BRUSH_SIZE, MAX_BRUSH_SIZE);
+            }
+            SliderKind::BrushOpacity => {
+                self.brush_opacity = (0.05 + 0.95 * t).clamp(0.05, 1.0);
+            }
+            SliderKind::FillTolerance => {
+                self.fill_tolerance = (t * 128.0).round().clamp(0.0, 128.0) as u8;
+            }
+            SliderKind::LayerOpacity => {
+                self.doc.set_active_opacity(0.05 + 0.95 * t);
+            }
+        }
+        self.bump_hud();
     }
 
     fn effective_camera_gesture(&self, button_code: u32) -> Option<GestureMode> {
-        // Middle mouse button pans directly.
         if button_code == 274 {
             return Some(GestureMode::Pan);
         }
-        // Barrel button 1 pans, barrel button 2 eyedrops (handled on press).
         if self.space_held || self.tool == Tool::Hand || self.tablet.barrel_1 {
             if self.space_held && self.ctrl_held {
                 return Some(GestureMode::Scale);
@@ -349,17 +442,35 @@ impl App {
         None
     }
 
+    pub fn sample_eyedropper(&mut self, sx: f32, sy: f32) {
+        let world = self.cam.screen_to_world(sx, sy, self.win_w as f32, self.win_h as f32);
+        let col = self.doc.sample_composited(world[0].round() as i32, world[1].round() as i32);
+        if col[3] > 0 {
+            self.set_custom_color(col);
+            self.set_status(format!("PICKED #{:02X}{:02X}{:02X}", col[0], col[1], col[2]));
+        } else {
+            self.set_status("EMPTY PIXEL");
+        }
+    }
+
     pub fn on_pointer_down(&mut self, sx: f32, sy: f32, button_code: u32, pressure: f32) {
         self.pointer_screen = [sx, sy];
         self.pointer_inside = true;
         self.button_down = true;
+        self.active_button = Some(button_code);
         self.last_screen = [sx, sy];
         self.last_pressure = pressure.clamp(0.05, 1.0);
 
         // UI hit test first (only on primary button when not holding Space/R).
         if button_code == 272 && !self.space_held && !self.r_held {
+            if let Some(slider) = crate::ui::hit_slider(self, sx as i32, sy as i32) {
+                self.gesture = GestureMode::UiSlider(slider);
+                crate::ui::update_slider_from_x(self, slider, sx as i32);
+                return;
+            }
             if crate::ui::handle_click(self, sx as i32, sy as i32) {
                 self.button_down = false;
+                self.active_button = None;
                 self.bump_hud();
                 return;
             }
@@ -368,32 +479,16 @@ impl App {
             return;
         }
 
-        // Camera gesture (Space+drag pan, Space+Ctrl scale, Space+Shift rotate, R rotate, MMB pan)
+        // Camera gesture
         if let Some(g) = self.effective_camera_gesture(button_code) {
             self.gesture = g;
             self.needs_redraw = true;
             return;
         }
 
-        // Right-click or barrel button 2 acts as quick eyedropper
-        let world = self.cam.screen_to_world(sx, sy, self.win_w as f32, self.win_h as f32);
+        // Right-click or barrel button 2 acts as exact eyedropper
         if button_code == 273 || self.tablet.barrel_2 || self.tool == Tool::Eyedropper {
-            let col = self.doc.sample_composited(world[0].round() as i32, world[1].round() as i32);
-            if col[3] > 0 {
-                // Find closest palette swatch
-                if let Some((best, _)) = QUICK_PALETTE
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, p)| {
-                        (p[0] as i32 - col[0] as i32).pow(2)
-                            + (p[1] as i32 - col[1] as i32).pow(2)
-                            + (p[2] as i32 - col[2] as i32).pow(2)
-                    })
-                {
-                    self.color_idx = best;
-                    self.set_status(format!("PICKED #{:02X}{:02X}{:02X}", col[0], col[1], col[2]));
-                }
-            }
+            self.sample_eyedropper(sx, sy);
             return;
         }
 
@@ -401,6 +496,7 @@ impl App {
             return;
         }
 
+        let world = self.cam.screen_to_world(sx, sy, self.win_w as f32, self.win_h as f32);
         let eff_tool = if self.tablet.is_eraser_tip {
             Tool::Eraser
         } else {
@@ -431,6 +527,7 @@ impl App {
                     self.last_pressure,
                     self.tablet.tilt,
                     eraser,
+                    true,
                 );
                 self.gesture = GestureMode::Drawing;
                 self.needs_redraw = true;
@@ -452,19 +549,23 @@ impl App {
             }
             Tool::Shape => {
                 self.gesture = GestureMode::ShapeDrag;
+                let col = self.active_color();
                 self.shape_preview = Some(VectorObj {
                     kind: self.shape_kind.to_vector_kind(),
                     points: vec![world, world],
-                    stroke_color: self.active_color(),
+                    stroke_color: col,
                     stroke_width: self.brush_size,
-                    fill_color: if self.shape_fill { Some(self.active_color()) } else { None },
+                    fill_color: if self.shape_fill { Some(col) } else { None },
                     closed: false,
                 });
                 self.needs_redraw = true;
             }
             Tool::VectorPen => {
                 self.poly_points.push(world);
-                self.set_status(format!("PATH {} PTS  (ENTER:COMMIT  ESC:CANCEL)", self.poly_points.len()));
+                self.set_status(format!(
+                    "PATH {} PTS  (ENTER:COMMIT  ^+ENTER:CLOSE  ESC:CANCEL)",
+                    self.poly_points.len()
+                ));
             }
             Tool::Move => {
                 self.doc.push_undo();
@@ -484,9 +585,21 @@ impl App {
         let dx_s = sx - prev_screen[0];
         let dy_s = sy - prev_screen[1];
 
+        // Track UI hover state only when idle (bumps HUD only when hover target changes).
+        if self.gesture == GestureMode::None {
+            let new_hover = crate::ui::hit_hover_id(self, sx as i32, sy as i32);
+            if new_hover != self.hover_id {
+                self.hover_id = new_hover;
+                self.bump_hud();
+            }
+        }
+
         let world = self.cam.screen_to_world(sx, sy, self.win_w as f32, self.win_h as f32);
 
         match self.gesture {
+            GestureMode::UiSlider(kind) => {
+                crate::ui::update_slider_from_x(self, kind, sx as i32);
+            }
             GestureMode::Pan => {
                 let (s, c) = (-self.cam.rotation).sin_cos();
                 let wx_d = (dx_s / self.cam.zoom) * c - (dy_s / self.cam.zoom) * s;
@@ -506,32 +619,42 @@ impl App {
             }
             GestureMode::Drawing => {
                 let idx = self.doc.active_layer;
-                let eraser = self.tablet.is_eraser_tip || self.tool == Tool::Eraser;
-                let p = pressure.clamp(0.05, 1.0);
-                let off = self.doc.layers[idx].offset;
-                let col = self.active_color();
-                stroke_segment(
-                    &mut self.doc,
-                    idx,
-                    self.last_world[0] - off[0],
-                    self.last_world[1] - off[1],
-                    world[0] - off[0],
-                    world[1] - off[1],
-                    self.brush_size,
-                    self.brush_opacity,
-                    col,
-                    self.last_pressure,
-                    p,
-                    self.tablet.tilt,
-                    eraser,
-                );
-                self.last_pressure = p;
-                self.last_world = world;
-                self.needs_redraw = true;
+                if let Some(layer) = self.doc.layers.get(idx) {
+                    if !layer.is_vector() {
+                        let eraser = self.tablet.is_eraser_tip || self.tool == Tool::Eraser;
+                        let p = pressure.clamp(0.05, 1.0);
+                        let off = layer.offset;
+                        let col = self.active_color();
+                        stroke_segment(
+                            &mut self.doc,
+                            idx,
+                            self.last_world[0] - off[0],
+                            self.last_world[1] - off[1],
+                            world[0] - off[0],
+                            world[1] - off[1],
+                            self.brush_size,
+                            self.brush_opacity,
+                            col,
+                            self.last_pressure,
+                            p,
+                            self.tablet.tilt,
+                            eraser,
+                            false,
+                        );
+                        self.last_pressure = p;
+                        self.last_world = world;
+                        self.needs_redraw = true;
+                    }
+                }
             }
             GestureMode::ShapeDrag => {
                 if let Some(obj) = &mut self.shape_preview {
-                    obj.points[1] = world;
+                    let end = if self.shift_held {
+                        constrain_shape_end(obj.kind, obj.points[0], world)
+                    } else {
+                        world
+                    };
+                    obj.points[1] = end;
                     self.needs_redraw = true;
                 }
             }
@@ -554,8 +677,14 @@ impl App {
         self.last_screen = [sx, sy];
     }
 
-    pub fn on_pointer_up(&mut self) {
+    pub fn on_pointer_up(&mut self, button_code: Option<u32>) {
+        if let (Some(released), Some(active)) = (button_code, self.active_button) {
+            if released != active {
+                return;
+            }
+        }
         self.button_down = false;
+        self.active_button = None;
         if self.gesture == GestureMode::ShapeDrag {
             if let Some(obj) = self.shape_preview.take() {
                 let idx = self.doc.ensure_active_vector();
@@ -580,11 +709,9 @@ impl App {
             return;
         }
         if self.shift_held {
-            // Shift + scroll rotates canvas
             self.cam.rotation += (-dy * 0.08).clamp(-0.4, 0.4);
             self.bump_hud();
         } else {
-            // Scroll zooms toward cursor
             let before = self.cam.screen_to_world(
                 self.pointer_screen[0],
                 self.pointer_screen[1],
@@ -605,8 +732,18 @@ impl App {
         }
     }
 
+    pub fn on_scroll_h(&mut self, dx: f32) {
+        if dx.abs() < 0.01 {
+            return;
+        }
+        let (s, c) = (-self.cam.rotation).sin_cos();
+        let step = dx * 28.0 / self.cam.zoom;
+        self.cam.cx += step * c;
+        self.cam.cy += step * s;
+        self.bump_hud();
+    }
+
     pub fn on_key(&mut self, keysym_name: &str, ch: Option<char>, pressed: bool) {
-        // Track modifiers
         match keysym_name {
             "Control_L" | "Control_R" => self.ctrl_held = pressed,
             "Shift_L" | "Shift_R" => self.shift_held = pressed,
@@ -631,6 +768,11 @@ impl App {
                 return;
             }
             if self.editing_export_path {
+                if self.ctrl_held && (keysym_name == "u" || keysym_name == "U") {
+                    self.export_opts.path.clear();
+                    self.bump_hud();
+                    return;
+                }
                 if keysym_name == "BackSpace" {
                     self.export_opts.path.pop();
                     self.bump_hud();
@@ -658,12 +800,17 @@ impl App {
                 }
                 "z" => {
                     if self.doc.undo() {
-                        self.set_status("UNDO");
+                        self.set_status(format!("UNDO ({})", self.doc.undo_len()));
                     }
                 }
                 "Z" | "y" | "Y" => {
                     if self.doc.redo() {
-                        self.set_status("REDO");
+                        self.set_status(format!("REDO ({})", self.doc.redo_len()));
+                    }
+                }
+                "d" | "D" => {
+                    if self.doc.duplicate_active_layer() {
+                        self.set_status("DUPLICATED LAYER");
                     }
                 }
                 "q" | "Q" => self.should_quit = true,
@@ -732,17 +879,14 @@ impl App {
             "R" => {
                 let step = std::f32::consts::FRAC_PI_2;
                 self.cam.rotation = ((self.cam.rotation / step).round() + 1.0) * step;
-                self.set_status(format!("ROTATE {:.0}°", self.cam.rotation.to_degrees().rem_euclid(360.0)));
+                self.set_status(format!(
+                    "ROTATE {:.0}°",
+                    self.cam.rotation.to_degrees().rem_euclid(360.0)
+                ));
             }
             "o" | "O" => self.toggle_export_region(),
-            "bracketleft" => {
-                self.brush_size = (self.brush_size - 2.0).max(MIN_BRUSH_SIZE);
-                self.set_status(format!("SIZE {:.0} PX", self.brush_size));
-            }
-            "bracketright" => {
-                self.brush_size = (self.brush_size + 2.0).min(MAX_BRUSH_SIZE);
-                self.set_status(format!("SIZE {:.0} PX", self.brush_size));
-            }
+            "bracketleft" => self.step_brush_size(false),
+            "bracketright" => self.step_brush_size(true),
             "n" | "N" => {
                 if self.shift_held {
                     self.doc.add_vector_layer();
@@ -752,10 +896,15 @@ impl App {
                     self.set_status("NEW RASTER LAYER");
                 }
             }
-            "1" => { self.color_idx = 0; self.bump_hud(); }
-            "2" => { self.color_idx = 1; self.bump_hud(); }
-            "3" => { self.color_idx = 2; self.bump_hud(); }
-            "4" => { self.color_idx = 3; self.bump_hud(); }
+            "Delete" => {
+                if self.doc.clear_active_layer() {
+                    self.set_status("LAYER CLEARED");
+                }
+            }
+            "1" => self.set_palette_color(0),
+            "2" => self.set_palette_color(1),
+            "3" => self.set_palette_color(2),
+            "4" => self.set_palette_color(3),
             _ => {}
         }
     }
